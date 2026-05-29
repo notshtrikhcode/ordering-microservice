@@ -19,23 +19,31 @@ func New(cfg config.AppConfig) *AppiumService {
 	return &AppiumService{cfg: cfg}
 }
 
+func (s *AppiumService) GetConfig(restaurant string) (config.RestaurantConfig, error) {
+	switch strings.ToLower(restaurant) {
+	case "rostics":
+		return s.cfg.Rostics, nil
+	case "vit":
+		return s.cfg.Vit, nil
+	default:
+		return config.RestaurantConfig{}, fmt.Errorf("неизвестный ресторан: %s", restaurant)
+	}
+}
+
 // ConnectADB подключается к Redroid-контейнеру по TCP
 func (s *AppiumService) ConnectADB(port int) (string, error) {
 	addr := fmt.Sprintf("%s:%d", s.cfg.RedroidHost, port)
 	cmd := exec.Command("adb", "connect", addr)
-	out, err := cmd.CombinedOutput()
+	_, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("adb connect failed: %v | %s", err, out)
+		return "", fmt.Errorf("adb connect failed: %w", err)
 	}
-	if !strings.Contains(strings.ToLower(string(out)), "connected") {
-		return "", fmt.Errorf("adb connect unexpected output: %s", out)
-	}
-	// Для Redroid UDID обычно совпадает с адресом подключения
 	return addr, nil
 }
 
-// StartSession создаёт сессию Appium для конкретного устройства и приложения
-func (s *AppiumService) StartSession(udid, pkg, activity string) (*selenium.WebDriver, error) {
+// StartSession создаёт сессию Appium для конкретного устройства
+// ВАЖНО: возвращаем selenium.WebDriver (интерфейс), а не *selenium.WebDriver
+func (s *AppiumService) StartSession(udid, pkg, activity string) (selenium.WebDriver, error) {
 	caps := selenium.Capabilities{
 		"platformName":              "Android",
 		"appium:automationName":     "UiAutomator2",
@@ -45,45 +53,39 @@ func (s *AppiumService) StartSession(udid, pkg, activity string) (*selenium.WebD
 		"appium:appActivity":        activity,
 		"appium:noReset":            true,
 		"appium:newCommandTimeout":  120,
-		"appium:waitForIdleTimeout": 0, // Отключаем ожидание анимаций для скорости
+		"appium:waitForIdleTimeout": 0,
 	}
-
-	driver, err := selenium.NewRemote(caps, s.cfg.AppiumURL+"/wd/hub")
-	if err != nil {
-		return nil, fmt.Errorf("appium session failed: %w", err)
-	}
-	return driver, nil
+	return selenium.NewRemote(caps, s.cfg.AppiumURL+"/wd/hub")
 }
 
-// FindAndClickItem ищет товар и кликает по нему
-func (s *AppiumService) FindAndClickItem(driver *selenium.WebDriver, itemName string) error {
-	xpath := fmt.Sprintf(`//android.widget.TextView[contains(@text, '%s')]`, itemName)
+// FindAndClickItem ищет товар в меню и кликает по нему
+func (s *AppiumService) FindAndClickItem(driver selenium.WebDriver, item string, titleID string) error {
+	xpath := fmt.Sprintf(`//android.widget.TextView[@resource-id="%s" and contains(@text, "%s")]`, titleID, item)
 
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 12; i++ {
 		elem, err := driver.FindElement(selenium.ByXPATH, xpath)
 		if err == nil {
 			displayed, _ := elem.IsDisplayed()
 			if displayed {
-				log.Printf("✅ Found '%s' on screen", itemName)
+				log.Printf("✅ Найдено '%s' на экране", item)
 				return s.ClickElement(driver, elem)
 			}
 		}
 
-		log.Printf("🔍 Scrolling... (%d/10)", i+1)
+		log.Printf("🔍 Скроллим... (%d/12)", i+1)
 		if err := s.ScrollDown(driver); err != nil {
-			log.Printf("⚠️ Scroll error: %v", err)
-			break
+			log.Printf("⚠️ Ошибка скролла: %v", err)
 		}
 		time.Sleep(400 * time.Millisecond)
 	}
-	return fmt.Errorf("item '%s' not found after scrolling", itemName)
+	return fmt.Errorf("позиция '%s' не найдена после скролла", item)
 }
 
 // ScrollDown использует нативный жест Appium
-func (s *AppiumService) ScrollDown(driver *selenium.WebDriver) error {
+func (s *AppiumService) ScrollDown(driver selenium.WebDriver) error {
 	_, err := driver.ExecuteScript("mobile: scrollGesture", []interface{}{
 		map[string]interface{}{
-			"left": 0, "top": 1000, "width": 1080, "height": 1000,
+			"left": 0, "top": 800, "width": 1080, "height": 1200,
 			"direction": "down", "percent": 3.0, "speed": 5000,
 		},
 	})
@@ -91,7 +93,7 @@ func (s *AppiumService) ScrollDown(driver *selenium.WebDriver) error {
 }
 
 // ClickElement кликает в центр элемента
-func (s *AppiumService) ClickElement(driver *selenium.WebDriver, elem selenium.WebElement) error {
+func (s *AppiumService) ClickElement(driver selenium.WebDriver, elem selenium.WebElement) error {
 	loc, _ := elem.Location()
 	sz, _ := elem.Size()
 	x := loc.X + sz.Width/2
@@ -101,12 +103,14 @@ func (s *AppiumService) ClickElement(driver *selenium.WebDriver, elem selenium.W
 		map[string]interface{}{"x": x, "y": y},
 	})
 	if err != nil {
+		log.Println("⚠️ Gesture click failed, fallback to standard click")
 		return elem.Click()
 	}
 	return nil
 }
 
-func (s *AppiumService) CloseSession(driver *selenium.WebDriver) {
+// CloseSession завершает сессию
+func (s *AppiumService) CloseSession(driver selenium.WebDriver) {
 	if driver != nil {
 		driver.Quit()
 	}

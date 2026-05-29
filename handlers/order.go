@@ -13,10 +13,14 @@ import (
 
 type OrderHandler struct {
 	svc *service.AppiumService
+	cfg config.AppConfig // Храним конфиг отдельно, чтобы не лезть в приватные поля сервиса
 }
 
 func NewOrderHandler(cfg config.AppConfig) *OrderHandler {
-	return &OrderHandler{svc: service.New(cfg)}
+	return &OrderHandler{
+		svc: service.New(cfg),
+		cfg: cfg,
+	}
 }
 
 func (h *OrderHandler) HandleOrder(w http.ResponseWriter, r *http.Request) {
@@ -34,22 +38,18 @@ func (h *OrderHandler) HandleOrder(w http.ResponseWriter, r *http.Request) {
 	log.Printf("📥 Gateway → Order: Restaurant=%s | Items=%v", req.Restaurant, req.Items)
 
 	resp := types.OrderResponse{Success: true}
-	var devCfg config.DeviceConfig
 
-	switch req.Restaurant {
-	case "rostics":
-		devCfg = h.svc.cfg.Rostics //depricated
-	case "vit":
-		devCfg = h.svc.cfg.Vit
-	default:
+	// Получаем конфиг ресторана через публичный метод сервиса
+	restCfg, err := h.svc.GetConfig(req.Restaurant)
+	if err != nil {
 		resp.Success = false
-		resp.Message = "unsupported restaurant"
+		resp.Message = err.Error()
 		writeJSON(w, http.StatusBadRequest, resp)
 		return
 	}
 
 	// 1. Подключение к Redroid
-	udid, err := h.svc.ConnectADB(devCfg.ADBPort)
+	udid, err := h.svc.ConnectADB(restCfg.ADBPort)
 	if err != nil {
 		log.Printf("❌ Redroid connect error: %v", err)
 		resp.Success = false
@@ -59,7 +59,7 @@ func (h *OrderHandler) HandleOrder(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Старт Appium сессии
-	driver, err := h.svc.StartSession(udid, devCfg.AppPackage, devCfg.AppActivity)
+	driver, err := h.svc.StartSession(udid, restCfg.AppPackage, restCfg.AppActivity)
 	if err != nil {
 		log.Printf("❌ Appium session error: %v", err)
 		resp.Success = false
@@ -71,12 +71,13 @@ func (h *OrderHandler) HandleOrder(w http.ResponseWriter, r *http.Request) {
 
 	// 3. Обработка позиций
 	added := []string{}
+	var failed []string
+
 	for _, item := range req.Items {
-		if err := h.svc.FindAndClickItem(driver, item); err != nil {
+		// Передаём titleID из конфига ресторана
+		if err := h.svc.FindAndClickItem(driver, item, restCfg.TitleID); err != nil {
 			log.Printf("⚠️ Failed to add '%s': %v", item, err)
-			resp.Success = false
-			resp.Message = fmt.Sprintf("failed to find '%s'", item)
-			// Можно продолжить или прервать. Здесь продолжаем.
+			failed = append(failed, item)
 		} else {
 			added = append(added, item)
 			log.Printf("✅ Added '%s' to cart", item)
@@ -84,7 +85,15 @@ func (h *OrderHandler) HandleOrder(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp.Added = added
-	resp.Message = "order processed"
+	resp.Failed = failed
+
+	if len(failed) > 0 {
+		resp.Success = false
+		resp.Message = fmt.Sprintf("partially processed: %d failed", len(failed))
+	} else {
+		resp.Message = "order processed"
+	}
+
 	writeJSON(w, http.StatusOK, resp)
 }
 

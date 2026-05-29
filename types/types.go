@@ -7,6 +7,7 @@ type OrderRequest struct {
 
 type OrderResponse struct {
 	Success bool     `json:"success"`
+	Failed  []string `json:"failed, omitempty"`
 	Message string   `json:"message"`
 	Added   []string `json:"added,omitempty"`
 }
